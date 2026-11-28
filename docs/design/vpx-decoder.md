@@ -1,12 +1,14 @@
 # In-house VP8 and VP9 decoding: design
 
-Status: proposal, 2026-11-28. Nothing here is implemented yet.
+Status: proposal, revision 2, 2026-11-28. Nothing here is implemented yet.
 
 This document decides how VP8 and VP9 decoding moves out of the third-party
-module `github.com/thesyncim/govpx` (v0.5.2, BSD-3-Clause, "Copyright (c) 2026,
-The govpx authors") and into go-avkit modules built on `go-videodsp/kernels`.
-It covers five things: the strategy (port or rewrite), the module layout, the
-kernels, the migration of `go-avkit/decode`, and the milestones.
+module `github.com/thesyncim/govpx` and into one go-avkit module built on
+`go-videodsp/kernels`. That module is `go-avkit/vpx`, described in §2.
+
+- The source of the port is govpx **v0.5.3**. Its licence is BSD-3-Clause,
+  "Copyright (c) 2026, The govpx authors".
+- The consumer is `go-avkit/decode` **v0.19.1**, `vpx.go` at `e59325a`.
 
 Each statement is marked as one of three kinds:
 
@@ -16,26 +18,35 @@ Each statement is marked as one of three kinds:
 - **inferred**: not checked yet. Each inferred statement names the step that
   will check it.
 
+When `go-avkit/vpx` is created, this document moves there.
+`go-avkit/vp9` keeps its header-only scope.
+
 ## 0. Starting point
 
-### Who calls govpx today
+### What decode uses from govpx
 
-`go-avkit/decode` is at v0.19.1, `e59325a`. Its `vpx.go` holds
-`type vpx struct{vp8 *govpx.VP8Decoder; vp9 *govpx.VP9Decoder; free []planeSet}` (read).
+Read in `vpx.go` at `e59325a`:
 
-- **Threads.** `vp9Options` turns on `Threads` and `DecoderRowMT` when
-  `Config.Threads >= 2`. `vp8Options` caps VP8 at 2 threads, which is a
-  two-stage row pipeline.
-- **Recycle.** This is not a decoder feature. It is a pool of at most
-  `maxFreePlanes = 4` packed output plane sets. `vpxFrame` copies govpx's
-  strided `Image` into those packed planes with `packPlane8/16`.
-- **Errors.** `classifyVPX` maps govpx's sentinels onto decode's: unsupported,
-  over-limit, closed, and bitstream errors.
-- **Duplicated parsing.** `checkVPX`, `vp9Frames`, `vp9FrameSize` and a private
-  `bitReader` repeat the superframe split and header parse that `go-avkit/vp9`
-  already provides (`SplitSuperframe`, `ParseHeader`).
-- **Tests that use govpx types.** `vpx_guard_test.go` and `vpx_threads_test.go`
-  use govpx types and seams (`newGovpx8`, `newGovpx9`).
+- **Construction.**
+  - `govpx.VP9DecoderOptions{MaxWidth: side, MaxHeight: side}` at `:127`.
+  - `govpx.DecoderOptions{MaxWidth: side, MaxHeight: side}` at `:137`.
+  - Threads: VP9 gets `Threads` plus `DecoderRowMT` when `Config.Threads >= 2`;
+    VP8 is capped at `Threads = 2`.
+- **Per packet** (`:166-173`): `DecodeWithPTS(data, uint64(pts))`, then
+  `NextFrame()` (returns an image and ok), then `LastFrameCorrupted()`. The
+  corruption flag becomes `Frame.Corrupt`.
+- **Images.** The image is strided and aliases decoder storage. `vpxFrame`
+  copies it into packed, owned `Frame` planes (`packPlane8/16`).
+- **Recycle** is decode's pool of at most `maxFreePlanes = 4` packed plane sets.
+- **Errors.** `classifyVPX` maps govpx's sentinels onto unsupported, over-limit,
+  closed and bitstream errors.
+- **Superframes.** `vp9Frames` (`:325-337`) splits a superframe by its index.
+  "A packet without a well-formed index is one frame, as govpx reads it"
+  (`:325-326`), returning `[][]byte{data}` at `:331`, `:336` and `:347`.
+- **Tests on govpx types.** `vpx_guard_test.go` and `vpx_threads_test.go`.
+- **The govpx version** in decode's `go.mod` at `e59325a` is still **v0.5.2**
+  (`go.mod:15`). Step D-1 (§4) bumps it to v0.5.3 so that the port and the
+  dependency are the same code.
 
 ### Conformance (measured)
 
@@ -44,394 +55,467 @@ on every picture, with and without `GOEXPERIMENT=simd`. The three VP9 4:4:0
 vectors are refused with `ErrUnsupported`, and 0 vectors differ.
 
 The tests are `vpx_libvpx_test.go:23` (`const libvpxVectors = 376`) and
-`TestLibvpxVectorsThreaded`. The vectors are fetched by `tools/vpxfetch`.
+`TestLibvpxVectorsThreaded`.
 
 ### Speed (measured)
 
 The source is go-avkit/decode#125, comment "Measured on tag v0.19.0". Setup:
 
 - 1080p crowd_run, first 300 frames, encoded by libvpx at 4 Mb/s.
-- Linux/amd64, Ryzen 9 7950X, one pinned core, 5 interleaved rounds.
+- Ryzen 9 7950X, one pinned core, 5 interleaved rounds.
 - 1-minute load between 1.0 and 3.4.
-- Reference: libvpx through `ffmpeg -threads 1`.
+- Reference: libvpx via `ffmpeg -threads 1`.
 
-Single-thread µs per frame:
+µs per frame:
 
-| stream     | decode t1 | t1+Recycle | libvpx x1 | ratio (t1) |
-|------------|-----------|------------|-----------|------------|
-| VP9 1-tile | 7495      | 7260       | 2623      | 2.86x      |
-| VP9 4-tile | 7553      | 7319       | 2610      | 2.89x      |
-| VP8        | 5172      | 4927       | 2427      | 2.13x      |
+| stream     | t1   | t1+Recycle | t4   | t4+Recycle | libvpx x1 |
+|------------|------|------------|------|------------|-----------|
+| VP9 1-tile | 7495 | 7260       | 3448 | 3163       | 2623      |
+| VP9 4-tile | 7553 | 7319       | 2745 | 2491       | 2610      |
+| VP8        | 5172 | 4927       | 3601 | 3392       | 2427      |
 
-Where the time goes (measured, profiles from #125 and the 2026-11-28 handoff):
+### Profiles: partial, and they set no targets
 
-- **VP9:** vertical convolve about 20%, loop filter 23%.
-- **VP8:** loop filter 30% in #125 and 40% in the handoff; token reading 20%;
-  `runtime.memmove` 12.5%, which is decode's per-frame copy.
+- **VP9 1080p:** vertical convolve about 20%, loop filter 23%
+  (the 2026-11-28 handoff).
+- **VP8 1080p** (#125): loop filter 30%, token reading 20%,
+  `runtime.memmove` 12.5%. The memmove is decode's per-frame copy.
 
-### The existing go-avkit pieces (read)
+These shares come from different builds and do not add up to a whole profile.
+They give a floor, not a plan.
 
-- **go-avkit/vp8** has `ParseFrameTag`, `ParseKeyFrameHeader` (it stops before
-  the token probabilities), segmentation, loop-filter and quantiser headers.
-- **go-avkit/vp9** has `ParseHeader` (uncompressed header up to the render
-  size) and `SplitSuperframe`. Its README says "It does not decode frames".
-- **go-avkit/boolcoder** has a bool decoder with a 32-bit window. It refills
-  one byte per `fill()` and normalises one bit per loop turn, and `Literal`
-  loops `Bool(128)`. That is correct but too slow for a decoder's token loop.
+- Even if VP9 convolution and loop filtering cost nothing, the rest would still
+  take 0.57 × 7495 ≈ **4272 µs**. That is 1.63x libvpx.
+- So the rest of the VP9 decoder (parsing, mode decoding, tokens,
+  reconstruction, and whatever the partial profile does not name) must get
+  faster too.
 
-### govpx's size (measured at v0.5.2)
+For that reason milestone M0 starts with a **complete flat profile**:
 
-Source lines, excluding tests. Counted with `git ls-files` and `git show` per
-file. The total is 230,794 source and 260,662 test lines, and the encoder
-accounts for most of it.
+- every function above 0.5%, for govpx-port and for libvpx (`perf` on
+  `ffmpeg -threads 1`);
+- grouped into the same stages: bool/tokens, modes/MV, inter prediction,
+  intra, itx, reconstruction add, loop filter, copy/alloc, other.
+
+Every target after M0 is derived from that table (§5).
+
+### govpx v0.5.3 (measured and read)
+
+Source lines, excluding tests, counted with `git ls-files` and `git show`. The
+total is 231,222 source and 263,271 test lines, and the encoder accounts for
+most of it.
 
 | part | source lines |
 |---|---|
 | VP9 decoder: `internal/vp9/decoder` | 7,515 |
-| VP9 decoder: `internal/vp9/codec/vp9_decoder*.go` (8 files: core, adapt, highbd, loopfilter, mfqe, modes, rowmt_modes, threading) | 10,848 |
+| VP9 decoder: `internal/vp9/codec/vp9_decoder*.go` (8 files) | 10,890 |
 | VP9 decoder: `dsp` (part of it is encoder SAD and variance) | 9,970 |
 | VP9 decoder: `tables` | 3,332 |
 | VP9 decoder: `common` | 1,213 |
 | VP9 decoder: `bitstream` | 1,026 |
-| VP8 decoder: `internal/vp8/decoder` | 6,182 |
+| VP8 decoder: `internal/vp8/decoder` | 6,211 |
 | VP8 decoder: `dsp` | 3,727 |
 | VP8 decoder: `boolcoder` | 1,366 |
 | VP8 decoder: `common` | 949 |
 | VP8 decoder: `tables` | 824 |
-| VP8 decoder: its share of `internal/vp8/codec` (40,535 lines, encoder and decoder mixed) | not yet separated |
-| `internal/pixel`, Go-SIMD dataflow used by both decoders | 14,296 |
+| VP8 decoder: its share of `internal/vp8/codec` (40,579 lines, mixed) | not yet separated |
+| `internal/pixel`, used by both decoders | 14,296 |
 
-Licences on `internal/pixel` (read): it is copied from `thesyncim/goav1`
-(BSD-2-Clause), with that project's notice and patent text kept under
-`third_party/goav1/`.
+`internal/pixel` is imported by both decoders. This was read with
+`git grep "govpx/internal/pixel"` over `internal/vp8/{decoder,dsp}`,
+`internal/vp9/dsp` and `vp9_decoder*.go`.
 
-govpx contains no `.s` files. All of its SIMD is Go SIMD and needs
-`GOEXPERIMENT=simd`. govpx is pinned to libvpx v1.16.0
-(`1024874c5919305883187e2953de8fcb4c3d7fa6`, from `UPSTREAM.md`). Its NOTICE
-requires ported code to cite the libvpx source files.
+`internal/pixel` derives from `thesyncim/goav1` (BSD-2-Clause). That project's
+`LICENSE`, `NOTICE` and `PATENTS` sit in `third_party/goav1/`.
+
+At govpx's root are `LICENSE`, `NOTICE`, `LICENSE.libvpx` and `PATENTS.libvpx`
+(read: directory listing). govpx contains no `.s` files; its SIMD is Go SIMD
+under `GOEXPERIMENT=simd`.
+
+govpx is pinned to libvpx v1.16.0 (`UPSTREAM.md`). Its NOTICE requires derived
+code to cite the libvpx source files.
 
 ## 1. Decision: port the decoder subset of govpx; libvpx stays the oracle
 
-**Decision.** We port the decoder subset of govpx v0.5.2 into go-avkit and
-keep its notices. Then we replace its DSP one kernel family at a time with
-`go-videodsp/kernels`. We do not rewrite either decoder from the specifications.
-
-Why porting reaches 373/0 sooner:
+**Decision.** We port the decoder subset of govpx v0.5.3 into `go-avkit/vpx`.
+Then we replace its DSP and plumbing step by step, starting from a measured
+profile. We do not rewrite either decoder from the specifications.
 
 1. **A port reaches parity on day one.** The ported code is the code that
-   produces 373/0 today. The only work at that step is mechanical: cut out the
-   encoder, rename packages, and keep the notices. The check is the existing
-   vector suite plus a govpx-versus-port differential run (§4, step D0).
-2. **A rewrite must earn every vector again.** govpx itself shows how much that
-   costs.
-   - It needed upstream fixes to make 32 more VP9 vectors match, and profiles 1
-     to 3 started decoding at the same time: go-avkit/decode#128, govpx v0.3.1.
-   - The VP9 specification v0.7 is 167 pages of normative process, and every
-     page of it is exercised by the 376 vectors: reference scaling (§5.16),
-     intra-only frames, odd sizes, high bit depth (§5.20), and the
-     probability-adaptation rules (§8.4). Source: the contents pages, which were
+   produces 373/0 today. The check is the vector suite plus a differential lane
+   against govpx (§4, D0b).
+2. **A rewrite must earn every vector again.**
+   - govpx itself needed upstream fixes to make 32 more VP9 vectors match, and
+     profiles 1 to 3 started decoding at the same time (go-avkit/decode#128).
+   - The VP9 specification v0.7 is 167 pages of normative process, and the 376
+     vectors exercise reference scaling (§5.16), high bit depth (§5.20) and the
+     probability adaptation (§8.4). Source: its contents pages, which were
      opened.
-   - A rewrite delays the first in-house release by the whole of that work. A
-     port delays nothing.
-3. **Speed comes from the kernels, not from the bitstream code.** About 43%
-   (VP9) to 60%+ (VP8) of the measured time is spent in convolution, the loop
-   filter and token reading. Those are exactly the parts that §3 replaces with
-   new code, whichever strategy is chosen. Rewriting the parsing and control
-   code would buy correctness risk and no speed.
-4. **Licences.** go-avkit modules are BSD-3-Clause (`go-avkit/vp9/LICENSE`,
-   read) and govpx is BSD-3-Clause, so they are compatible.
-   - The port keeps the govpx copyright notice on every derived file and adds
-     the following under `third_party/`: govpx's LICENSE and NOTICE, goav1's
-     BSD-2 notice and patent text (only while code from `internal/pixel`
-     remains), and libvpx's `LICENSE` and `PATENTS`.
-   - These notices are never removed from a file that still derives from govpx.
+3. **Speed: no claim either way.** This document does not claim that the
+   parsing and control code is cheap. The 4272 µs floor in §0 suggests it is
+   not. The M0 profile decides what gets rewritten, and a rewrite of any stage
+   is allowed when the profile shows a gap.
 
-**What a rewrite would have bought, and how the port still gets it.**
+**The correctness contract.**
 
-- *Code we understand.* Each replaced kernel family is written from the libvpx
-  C and the specification. The bitstream code that remains is reviewed as it
-  moves.
-- *No Go-SIMD dependency.* Steps K1 to K4 make the hot paths assembly
-  (NEON/AVX2) through go-asmgen. After that, speed no longer depends on
-  `GOEXPERIMENT=simd` (inferred; measured at each step).
+- **Valid streams: a bound of 0.** The output must equal the integer decoding
+  process of the specifications (VP9 v0.7 §8; RFC 6386 with its reference
+  decoder, Attachment One, §20).
+  - The reason is drift. Any difference in a reference picture propagates
+    through motion compensation into every later inter frame until the next key
+    frame. An error bound per picture is therefore not a bound on the stream.
+  - Reordering the integer arithmetic is allowed when a range proof shows it
+    exact (§3). Changing the result is not.
+- **Invalid streams: no bound on the pictures.** Memory safety, no crash, and
+  the same error class as before (§4).
 
-**The oracle.** libvpx is the oracle, through the md5 of every picture in the
-376 vectors. The kernels have an additional oracle: a portable Go reference that
-is a line-by-line port of the libvpx C function it replaces, cited by path.
+The oracles are libvpx, through the md5 of every picture in the 376 vectors,
+and, for each kernel, a portable Go reference ported from the libvpx C function
+it replaces (cited by path).
 
-Bit identity is the contract here, not merely a porting step. VP8 and VP9
-decoding are normative:
-
-- VP9 v0.7 §8 defines the output samples exactly.
-- RFC 6386 ships a reference decoder as Attachment One (§20).
-
-So a kernel that is "within a bound" is a wrong decoder. Section 3 shows that
-inverse-transform intermediates are int16 for valid 8-bit streams. That fact is
-what makes exact SIMD cheap.
-
-## 2. Module layout; where Threads and Recycle live
+## 2. Layout: one module, go-avkit/vpx
 
 ```
-go-avkit/boolcoder   + Reader: wide-window bool decoder (VP8 and VP9 share the arithmetic)
-go-avkit/vp8         vp8 (headers, existing) + vp8/decoder (new, public)
-go-avkit/vp9         vp9 (headers, superframes, existing) + vp9/decoder (new, public)
-go-avkit/vpx         NEW, shared decoder plumbing for both codecs:
-                       vpx/frame   bordered frame buffers, reference pool, Image views
-                       vpx/rowmt   row and tile worker synchronisation
-                       vpx/pixel   TRANSITIONAL: ported govpx internal/pixel subset; deleted at K5
-go-videodsp/kernels  + vpx (shared VP8/VP9 kernels), vp8, vp9 packages (§3)
-go-avkit/decode      unchanged API; imports vp8/decoder and vp9/decoder; Recycle stays here
+go-avkit/vpx                 NEW module (BSD-3-Clause)
+  vp8/                       public VP8 decoder
+  vp9/                       public VP9 decoder
+  internal/pixel             ported from govpx internal/pixel (goav1-derived); shrinks as kernels land
+  internal/frame             bordered frame buffers, ref-counted picture pool
+  internal/rowmt             row/tile worker synchronisation
+  internal/bool              wide-window bool decoder (VP8 and VP9)
+  third_party/...            notices (§2.1)
+go-avkit/vp8, go-avkit/vp9   unchanged: header parsers, no dependencies
+go-avkit/boolcoder           unchanged
+go-videodsp/kernels          + vpx, vp8, vp9 kernel packages (§3)
+go-avkit/decode              unchanged API; imports go-avkit/vpx/vp8 and /vp9
 ```
 
-**Why `go-avkit/vpx` exists.** Both decoders import govpx's `internal/pixel`.
-This was read with `git grep "govpx/internal/pixel"` over
-`internal/vp8/{decoder,dsp}`, `internal/vp9/dsp` and
-`internal/vp9/codec/vp9_decoder*.go`.
+**Why one module.** Both decoders share `internal/pixel`, frame buffers and
+threading. A single module keeps these `internal`, so no public package exists
+only to be deleted later.
 
-- A Go `internal` package cannot be imported from another module.
-- The fleet rule is one implementation in the lowest shared library.
-- So the shared, non-kernel plumbing gets a single home.
+- `internal/pixel` can shrink to nothing without an API change.
+- `go-avkit/vp8` and `go-avkit/vp9` stay header-only and dependency-free.
+  `go-avkit/vpx` may import them for the header parse; decode keeps its own
+  until D1.
 
-`vpx/pixel` is explicitly temporary. Each kernel step deletes what it replaces,
-and K5 deletes the package. `frame` and `rowmt` stay, because they are decoder
-infrastructure and not DSP.
+**The wide bool decoder** lives in `vpx/internal/bool`, not in boolcoder. It is
+hot-path code shaped for the two decoders. boolcoder stays the small, general
+module it is now. If a third consumer appears, the reader moves to boolcoder,
+which is the lowest shared library.
 
-**Why the decoders live in the existing modules.** `vp8.ParseKeyFrameHeader`
-and `vp9.ParseHeader` already exist, and the new decoders become their callers.
-Decode can then stop duplicating the superframe and header parse (`checkVPX`,
-`vp9Frames`, `bitReader`).
+### Public decoder API
 
-**Decoder API: govpx-shaped, so that D0 is only an import swap.**
+The API covers everything decode uses today (§0), so step D0c is an import swap.
 
-- Construction: `decoder.New(decoder.Options{Threads int, RowMT bool, ...})`.
-- Calls: `Decode(packet []byte) error`, a frame accessor that returns a strided
-  `Image`, and `Close()`.
-- The `Image` aliases decoder storage and stays valid until the next `Decode`.
-- The error sentinels keep their meaning: not implemented, frame rejected,
-  closed, invalid data, need key frame. That way `classifyVPX` changes only its
-  import.
+```go
+type Options struct {
+    MaxWidth, MaxHeight int // refuse a frame above either (ErrFrameRejected); 0 = codec max
+    Threads             int // <= 1: serial
+    RowMT               bool // VP9 only: row-parallel within a tile
+}
+func New(o Options) (*Decoder, error)
+func (d *Decoder) DecodeWithPTS(packet []byte, pts uint64) error
+func (d *Decoder) NextFrame() (*Picture, bool)        // pictures in output order; one call per shown frame
+func (d *Decoder) LastFrameCorrupted() (bool, error)  // -> Frame.Corrupt
+func (d *Decoder) Close() error
+// Picture: strided planes, BitDepth, subsampling, PTS; Release() (F1, below)
+// errors: ErrNotImplemented, ErrFrameRejected, ErrClosed, ErrInvalidData, ErrNeedKeyFrame
+```
 
-**Threads** becomes a field of `decoder.Options` in each codec. Both codecs use
-`vpx/rowmt`.
+The method names and sentinel meanings are govpx's, so `classifyVPX` keeps its
+table and changes only its imports.
 
-- **VP9:** tile-parallel plus row-MT, with the same semantics as govpx's
-  `Threads` + `DecoderRowMT`.
-- **VP8:** starts at govpx's 2-stage pipeline. Milestone T1 widens it to N
-  workers over macroblock rows (inferred from libvpx having VP8 MB-row
-  threading; `vp8/decoder/threading.c` is to be opened at T1).
+**Threads** is the `Options.Threads` and `RowMT` pair. VP9 uses tile-parallel
+plus row-MT; VP8 uses a macroblock-row pipeline. Both are built on
+`internal/rowmt`.
 
-The note in decode's `Config.Threads` doc that VP9 above 8 bits is serial
-remains true until T1 measures otherwise.
+**Recycle and picture lifetime (F1).** decode's contract is an owned `Frame` per
+picture. Without Recycle, each picture is therefore an allocation. `DecodeInto`
+would only move the copy, because a shown picture is also a reference picture,
+and `show_existing_frame` outputs a picture the decoder still holds.
 
-**Recycle stays in decode.** It pools decode's packed output planes, not decoder
-buffers, so moving it would change decode's API for nothing. The decoder can
-make it cheaper:
+F1 instead adopts the scheme of go-avkit/h265, a ref-counted
+`DecodedPicture.Release()` (`recycle.go:191`, `output_lifetime_test.go`):
 
-- `vpx/frame` keeps a reference-frame pool, so the decoder stops allocating per
-  frame.
-- Milestone F1 adds `DecodeInto`, an optional path in which the decoder writes
-  the final picture straight into caller-owned packed planes. That removes the
-  per-frame copy, which was 12.5% of VP8 time (#125).
+- **Inside the decoder.** `Picture` holds a reference to its frame buffer, and
+  `Release` returns it to the `internal/frame` pool once neither the
+  reference-frame slots nor the caller hold it.
+- **In decode.** Recycle wraps this. With Recycle, decode hands out frames
+  backed by released pictures instead of packing a copy. Without Recycle, decode
+  keeps its owned copy, and its memory stays proportional to the pictures
+  output.
+
+F1 is therefore measured **with Recycle**.
+
+### 2.1 Licence notices, per module
+
+go-avkit modules are BSD-3-Clause (`go-avkit/vp9/LICENSE`, read), and govpx is
+BSD-3-Clause.
+
+**go-avkit/vpx:**
+
+- *govpx.* Its files carry no per-file headers. So the port **adds** the govpx
+  copyright line to each derived file, and ships govpx's `LICENSE` and `NOTICE`
+  as `third_party/govpx/`.
+- *libvpx.* `LICENSE.libvpx` and `PATENTS.libvpx` go in `third_party/libvpx/`.
+  Derived files cite their libvpx source file, as govpx's NOTICE requires.
+- *goav1.* goav1's `LICENSE` and `NOTICE` go in `third_party/goav1/`. Its
+  `PATENTS` file, the AOM patent licence, goes **at the module root** for as long
+  as any goav1-derived code remains in the module.
+- These notices are never removed from a file that still derives from govpx.
+
+**go-videodsp/kernels:** every VPx kernel whose portable reference is a
+line-by-line port of libvpx C cites its source file. The module then ships
+libvpx's `LICENSE` and `PATENTS` under `third_party/libvpx/`, plus a `PATENTS`
+at its root.
+
+**go-avkit/decode:** no derived code, so no new notices.
 
 ## 3. Kernels for go-videodsp/kernels
 
-### Rounding: VP8 and VP9 versus HEVC (read)
+### 3.1 Convolution (read)
 
-**VP9 inter prediction**, VP9 v0.7 §8.5.2, p. 87 (opened):
+**VP9**, VP9 v0.7 §8.5.2, p. 87:
 
 ```
 intermediate[r][c] = Clip1(Round2(s, 7))      // horizontal pass
-pred[r][c]         = Clip1(Round2(s, 7))      // vertical pass over intermediate
+pred[r][c]         = Clip1(Round2(s, 7))      // vertical pass
 intermediateHeight = (((h - 1) * yStep + 15) >> 4) + 8
 ```
 
-- There are 8-tap `subpel_filters[4][16][8]`, each summing to 128: regular,
-  smooth, sharp, bilinear.
-- The libvpx counterpart is `vpx_dsp/vpx_convolve.c:22-107`
-  (`clip_pixel(ROUND_POWER_OF_TWO(sum, FILTER_BITS))`, with `FILTER_BITS = 7`)
-  and `:158-190` (`temp[64 * 135]`, horizontal then vertical).
-- Averaging is `ROUND_POWER_OF_TWO(dst + res, 1)` (`:192-204`).
-- The tables are in `vp9/common/vp9_filter.c:15-79`.
+- The spec's `+ 15` is the worst case over fractional starting positions.
+  libvpx computes the exact count with `+ y0_q4`
+  (`vpx_dsp/vpx_convolve.c:179`).
+- The extra rows are never read by the vertical pass, so the outputs are
+  equal. A kernel may use either count.
+- Each pass is `clip_pixel(ROUND_POWER_OF_TWO(sum, 7))` (`:22-107`), and the
+  average is `ROUND_POWER_OF_TWO(dst + res, 1)` (`:192-204`).
+- The filter tables are `vp9/common/vp9_filter.c:15-79`.
 
-**VP8 inter prediction**, RFC 6386 §18.3 (opened): `return clamp255((a + 64) >> 7);`
-after each pass, with 6 taps summing to 128, horizontal into `temp[9][4]`, then
-vertical.
+**VP8**, RFC 6386 §18.3: `clamp255((a + 64) >> 7)` after each pass, with 6
+taps. libvpx: `vp8/common/filter.c:15-31` (tables) and `:33-109` (passes).
 
-- libvpx: `vp8/common/filter.c:15-31` holds the tables (`vp8_sub_pel_filters[8][6]`
-  and `vp8_bilinear_filters[8][2]`), and `:33-109` holds the two passes.
-- `VP8_FILTER_SHIFT = 7` (`filter.h:22`).
+**HEVC** (`hevc.HPass8` and `VPass8`) keeps an unclipped 14-bit intermediate and
+rounds at the weighting stage. **H.264** `mc.PutLuma` uses `+16 >> 5`, and its
+centre position `j` takes the unclipped intermediate with `+512 >> 10`. Neither
+kernel's arithmetic is reusable here.
 
-**HEVC**, by contrast (`go-videodsp/kernels` `hevc.HPass8`, `VPass8`):
+**The shared go-asmgen builder** is "N-tap multiply-accumulate,
+`Round2(·, R)`, clip to u8 between passes". It needs a **32-bit accumulator**:
 
-- 6-bit filters.
-- An unclipped 14-bit `int16` intermediate.
-- Rounding deferred to the weighting stage.
+- VP8's positive taps alone reach 160 × 255 = 40800 (half-sample row
+  `{3, -16, 77, 77, -16, 3}`, `filter.c:15-31`), which overflows int16.
+- The alternative is 16-bit saturating adds in a fixed order, with a written
+  proof that no partial sum saturates for any tap row and any 8-bit input.
 
-So the HEVC pass arithmetic is **not reusable**. Neither is H.264's fixed
-`1,-5,20,20,-5,1` filter with its `+16 >> 5` rounding (`mc.PutLuma`).
+What it covers:
 
-What generalises is one go-asmgen builder: "N-tap multiply-accumulate with a
-per-call coefficient vector, `round-shift R`, and saturate to u8 between
-passes", parameterised by N = 6 or 8, R = 7, and the clip policy. It covers:
+| codec | taps | R | covered |
+|---|---|---|---|
+| VP8 | 6 | 7 | fully |
+| VP9 | 8 | 7 | fully |
+| H.264 | 6 | 5 | only the 1-D half-sample positions (`b`, `h`); `j` is not covered |
 
-- VP8 (6, 7, clip);
-- VP9 (8, 7, clip);
-- H.264's full-sample passes (6, 5, fixed taps).
+### 3.2 Inverse transform (read)
 
-### Inverse transform
+**Rounding.** VP9 v0.7 §8.7.2, p. 100:
 
-- **VP9 v0.7 §8.7.2, p. 100 (opened).** The final rounding is
-  `Round2(T[i], Min(6, n + 2))`, that is 4, 5, 6 and 6 for 4x4 to 32x32.
-- **libvpx (read).** `vpx_dsp/inv_txfm.c` has the shifts at `:173`, `:345`,
-  `:742` and `:1206`. The constants are 14-bit cospi (`DCT_CONST_BITS 14`,
-  `txfm_common.h:17`; `cospi_16_64 = 11585`).
-- **HEVC.** The `hevc.IDCT` matrix is 7-bit (64/83/36), so it is **not reusable**.
-- **SIMD lanes.** `vpx_dsp/inv_txfm.h:24-59` says intermediates stay within
-  int16 for valid 8-bit streams, 18 bits at 10-bit and 20 bits at 12-bit.
-  `WRAPLOW` only wraps under `CONFIG_EMULATE_HARDWARE` (`:62-91`).
-  - 8-bit kernels may use 16-bit lanes.
-  - High-bit-depth kernels use 32-bit lanes.
-  - An invalid stream may produce different (but memory-safe) output, exactly
-    as in libvpx.
-- **VP8.** `vp8/common/idctllm.c` has `20091` and `35468` at `:26-27`, the IDCT
-  at `:29` and the inverse WHT at `:127`.
+- The final rounding is `Round2(T[i], Min(6, n + 2))`.
+- In **lossless** mode the WHT result is stored with **no** `Round2`.
+- libvpx's shifts are at `inv_txfm.c:173`, `:345`, `:742` and `:1206`. Its
+  constants are 14-bit cospi (`txfm_common.h:17`, `cospi_16_64 = 11585`).
 
-### Loop filter (read)
+**HEVC's** 7-bit matrix (`hevc.IDCT`) is not reusable.
 
-**One shared kernel.** `vp8/common/loopfilter_filters.c:45-88` (`vp8_filter`)
-is arithmetically the same as VP9's `filter4` (`vpx_dsp/loopfilter.c:80-110`).
-That includes the mask: `mask - 1` on a boolean equals `~mask`. One `Filter4`
-kernel therefore serves VP8's normal inner-edge filter and VP9's 4-wide filter.
+**Lane widths.** `inv_txfm.h:24-59` makes int16 a **storage** width for valid
+8-bit streams (18 bits at 10-bit, 20 bits at 12-bit). It does not make int16 an
+arithmetic width.
 
-The rest is codec-specific:
+- `idct4_c` forms `(input[0] + input[2]) * cospi_16_64` (`inv_txfm.c:138-139`).
+  The sum before the multiply can reach 17 bits.
+- So every multiply-accumulate is **widened**: `PMADDWD` on AVX2 and
+  `SMULL`/`SMLAL` on NEON, with a 32-bit accumulator, then the round-shift by
+  14, then narrowing.
+- `SQRDMULH` / `PMULHRSW` is exact only for a single product of in-range
+  operands. It may be used only where a range proof shows exactly that.
+- Each add-then-multiply in a kernel needs a written range proof, kept next to
+  the kernel's portable reference.
 
-- **VP9 only:** `filter8` (`:162-176`) and `filter16` (`:235-282`), the flat
-  masks (`:48`, `:61`), the `_dual` entry points (`:112-354`), and the
-  high-bit-depth versions (`:429+`).
-- **VP8 only:**
-  - The macroblock-edge filter (`:138`). Its taps are 27, 18 and 9, as in
-    `(27*w + 63) >> 7`, RFC 6386 §15.3 (opened).
-  - The simple filter (`:238-300`).
+**VP8.** `sinpi8sqrt2 = 35468` (`vp8/common/idctllm.c:27`) does not fit int16,
+and the C truncates with `>> 16`.
 
-The H.264 `lf.Deblock*` kernels share the edge gather/transpose builders but not
-the arithmetic.
+- SIMD uses the `PMULHW` add-back: multiply by `35468 - 65536` and add the input
+  back.
+- `cospi8sqrt2minus1 = 20091` (`:26`) uses `PMULHW` plus the input in the same
+  way.
 
-### What goes where
+**Two in-tree behaviours already differ on invalid input.** govpx's scalar
+`idct8` narrows each stage to int16 (`internal/vp9/dsp/idct8.go:36`, the same as
+libvpx's `int16_t step[]`). Its SIMD path computes in Int32
+(`idct_core_simd.go:26`). On out-of-range coefficients the two can differ. §4
+therefore does not require identical pictures on invalid input.
 
-| package | kernels | 8-bit first; then |
+### 3.3 Loop filter (read)
+
+**One shared kernel.** VP8's `vp8_filter` (`vp8/common/loopfilter_filters.c:45-88`)
+and VP9's `filter4` (`vpx_dsp/loopfilter.c:80-110`) are the same arithmetic.
+Both masks are 0/−1 byte values:
+
+- VP8 builds a 0/1 flag and returns `mask - 1`;
+- VP9 builds a 0/−1 accumulator and returns `~mask`.
+
+One `Filter4` kernel therefore serves both codecs.
+
+**VP9 only:**
+
+- `filter8` (`:162-180`) and `filter16` (`:235-282`);
+- the flat masks (`:48`, `:61`);
+- the `_dual` entry points (`:112-354`);
+- high bit depth from `:429`.
+
+**VP8 only:**
+
+- the macroblock-edge filter (`:138`), whose taps are `(27*w + 63) >> 7`,
+  `18` and `9` (RFC 6386 §15.3);
+- the simple filter (`:238-300`).
+
+H.264's `lf.Deblock*` shares the edge gather/transpose builders, not the
+arithmetic.
+
+### 3.4 What goes where
+
+| package | kernels | first 8-bit; then |
 |---|---|---|
-| `kernels/vpx` | `Filter4` H/V (+dual); convolve copy/avg (or reuse `pix` if it already has a `(a+b+1)>>1` average; inferred, checked at K2) | — |
-| `kernels/vp9` | `Convolve8{H,V,HV}` put/avg, w ∈ {4,8,16,32,64}, kernel table index; scaled `Convolve8` (x/y step); `LPF{H,V}{8,16}[Dual]`; `IDCT{4,8,16,32}Add` with eob-specialised partial variants (`_1`, `_12`, `_10`, `_38`, `_34`, `_135`), `IADST{4,8,16}` hybrids, `IWHT4x4Add`; intra predictors `dc/v/h/tm/d45/d63/d117/d135/d153/d207` for 4 to 32 | `[]uint16` + `bd` variants for profiles 2/3 |
-| `kernels/vp8` | `SixTap{16x16,8x8,8x4,4x4}`, `Bilinear*`; `MBFilter{H,V}`, `SimpleFilter{H,V}`; `IDCT4x4Add`, DC-only add, `IWalsh4x4`; intra `16x16/8x8 dc/v/h/tm`, the 10 `B_*` 4x4 modes | — |
+| `kernels/vpx` | `Filter4` H/V (+dual); convolve copy/avg (reuse `pix` if it has a `(a+b+1)>>1` average; inferred, checked at K2) | — |
+| `kernels/vp9` | `Convolve8{H,V,HV}` put/avg, w ∈ {4..64}; scaled `Convolve8`; `LPF{H,V}{8,16}[Dual]`; `IDCT{4,8,16,32}Add` with eob variants, `IADST{4,8,16}`, `IWHT4x4Add`; the 10 intra predictors, 4 to 32 | `[]uint16` + `bd` |
+| `kernels/vp8` | `SixTap*`, `Bilinear*`; `MBFilter{H,V}`, `SimpleFilter{H,V}`; `IDCT4x4Add`, DC-only, `IWalsh4x4`; intra 16x16/8x8 and 10 `B_*` 4x4 modes | — |
 
-**Reused from kernels as they are:**
+**Reused from kernels:**
 
 - the `cpu` dispatch;
-- the bounds-proved-once and `Try*` convention;
+- the bounds-once and `Try*` convention;
 - zero allocations;
-- NEON first, AVX2 second;
-- a portable reference as oracle;
+- NEON then AVX2;
 - the go-asmgen builders.
 
-**NEON instructions the VPx kernels need.** Several are in design.md §1's
-gap list of instructions missing from `cmd/asm`, and they go through the
-go-asmgen gap registry: `SQRDMULH` (itx), `URSHR`/`RSHRN`/`SQRSHRUN`
-(convolve round-shift-narrow), `UABD` (loop-filter masks), and `UADDL`/`USUBL`.
-Saturating int8 `SQADD`/`SQSUB` (filter4's `signed_char_clamp`) are inferred to
-be needed and are checked against the registry at K1.
+**NEON instructions needed.** These are checked against the go-asmgen gap
+registry (design.md §1): `SMULL`/`SMLAL`, `RSHRN`/`SQRSHRUN`, `URSHR`, `UABD`,
+`UADDL`/`USUBL`, `SQADD`/`SQSUB` and `SQRDMULH`.
 
-**The bool decoder is not a kernel.** It goes to `go-avkit/boolcoder` as a
-`Reader` with a machine-word window and normalisation by count-leading-zeros:
-
-- The VP8 arithmetic is read from RFC 6386 §7.3:
-  `split = 1 + (((range - 1) * prob) >> 8)`.
-- The VP9 process is VP9 v0.7 §9.2.
-- `vpx_dsp/bitreader.h` is to be opened at B1. That B1 work is what shows
-  whether the VP8 and VP9 forms are identical (inferred).
-
-## 4. Migration plan for go-avkit/decode
-
-Every step below is a release of the module it touches, followed by a decode
-release.
+## 4. Migration of go-avkit/decode, and security
 
 **Gates on every decode release:**
 
-- `TestLibvpxVectors` and `TestLibvpxVectorsThreaded` at **373 match / 3 refused
-  (4:4:0) / 0 differ**, run plain and with `GOEXPERIMENT=simd`, on amd64 and
-  arm64.
-- The fuzz targets, with their corpus committed.
-- `govulncheck`.
-- decode's exported API unchanged, checked with `gorelease` or `apidiff`
-  against the previous tag.
+- **Vectors.** `TestLibvpxVectors` and `TestLibvpxVectorsThreaded` give **373
+  match / 3 refused / 0 differ**, plain and with `GOEXPERIMENT=simd`, on amd64
+  and arm64.
+- **API.** `apidiff` against the previous tag reports no change.
+- **Supply chain.** `govulncheck` passes.
+- **Fuzzing.** The fuzz targets below pass, with their corpus committed.
 
-| step | what changes | release |
+**The differential lane (D0b to T1)** runs govpx and `go-avkit/vpx` side by
+side:
+
+- *The 376 vectors:* identical pictures, frame by frame.
+- *Range-checked inputs:* identical pictures. These are fuzz inputs that pass
+  libvpx's range checks; the harness rejects an input when any coefficient
+  leaves the `inv_txfm.h` ranges.
+- *Every other invalid input:* no crash, and the same error class
+  (`classifyVPX`). The pictures may differ (§3.2).
+
+| step | what changes | gate added |
 |---|---|---|
-| D0a | Port the govpx decoder subset into `vp9/decoder`, `vp8/decoder` and `go-avkit/vpx` (notices kept, encoder code cut). Each module runs the libvpx vectors itself (decode's `vpxfetch` list and md5s, reused). | vp8, vp9, vpx minor |
-| D0b | decode gains a test-only differential lane: govpx and the port on all 376 vectors and on the fuzz corpus. Same pictures, same error class, frame by frame. | decode patch |
-| D0c | decode switches `vpx.go` to the port. `classifyVPX` changes imports. `vpx_guard_test.go` and `vpx_threads_test.go` are rewritten on the new types. govpx stays only in the D0b test lane. | decode minor (dependency change) |
-| D1 | `checkVPX`, `vp9Frames` and `bitReader` are replaced by `vp9.SplitSuperframe` and `vp9.ParseHeader`. Risk: `SplitSuperframe` refuses zero-size frames; whether libvpx accepts them is checked on the vectors and the corpus before switching (inferred risk). | decode patch |
-| K1…K5, B1, F1, T1 | Kernel and plumbing milestones (§5). Each one lands in kernels, boolcoder, vpx, vp8 or vp9, and decode bumps the dependency. | decode patch each |
-| D2 | The D0b lane is removed and govpx leaves decode's `go.mod` entirely. README, the org landing page and the docs site say "VP8/VP9 decoded by go-avkit/vp8 and go-avkit/vp9". `Config.Threads` and the package doc are updated, and the "profile 0" versus "profiles 0 to 3" inconsistency between the package doc and `NewVP9` is fixed. | decode minor |
+| D-1 | decode bumps govpx v0.5.2 → v0.5.3 | vectors |
+| D0a | `go-avkit/vpx` v0.1.0: the port, its own vector suite (decode's `vpxfetch` list and md5s), and the notices of §2.1 | vectors in vpx |
+| D0b | decode adds the test-only differential lane | lane green |
+| D0c | decode switches to `go-avkit/vpx`; the two govpx-typed tests are rewritten | **Corrupt test**: a vector with a damaged frame yields `Frame.Corrupt`. **Size cap**: a frame above `MaxWidth`/`MaxHeight` is refused with `ErrOverLimit` before any allocation. **Threads floor**: crowd_run t2 ≤ 0.8 × t1 and t4 ≤ govpx's t4 × 1.05 (VP9 4-tile 2745, VP9 1-tile 3448, VP8 3601 µs), so a port that silently runs single-threaded fails |
+| D1 | decode's `vp9Frames`, `checkVPX` and `bitReader` are replaced by `vp9.SplitSuperframe` and `vp9.ParseHeader` | a malformed superframe index stays **one frame**, as at `vpx.go:325-337`, with a test per malformation (bad size bytes, zero-size frame, sum ≠ length). If the stricter `SplitSuperframe` is kept, the change of behaviour is stated in the release notes |
+| F1, K*, B1, T1 | §5 milestones; decode bumps the dependency each time | vectors, lane |
+| D2 (after T1) | lane removed; govpx leaves `go.mod`; README, landing page and docs updated; `Config.Threads` doc and the "profile 0" vs "profiles 0-3" text fixed | — |
 
-D2 can come right after D0c. Keeping the differential lane through K1 to K5
-costs one test dependency and catches any kernel that drifts from govpx's
-output, so the plan keeps it until K5.
+### Security
 
-## 5. Milestones
+- **Fuzz targets with committed corpora:**
+  - the `internal/bool` reader, including reads past the end, which must return
+    the defined padding behaviour (zeros, as libvpx's reader does; inferred,
+    `bitreader.h` is opened at B1) and never index out of bounds;
+  - each decoder, fed packets;
+  - the frame pool, fed a random sequence of decode, `NextFrame`, `Release` and
+    double `Release` calls;
+  - **asm against the portable reference**, a differential fuzz per kernel over
+    random blocks, strides and edge positions.
+- **32-bit overflow.** VP9 frame sizes reach 65536 × 65536. A bordered 12-bit
+  4:4:4 buffer is about (65536 + 2·160)² × 2 bytes × 3 planes ≈ 2.6 × 10¹⁰
+  bytes, which is more than 2³¹.
+  - All size arithmetic is done in `uint64` and checked against `MaxWidth` /
+    `MaxHeight` and a byte cap before allocation.
+  - A test on `GOARCH=386` and `GOARCH=arm` asserts the refusal.
+  - Bomb tests run under `GOMEMLIMIT` and `ulimit -v`.
+- **Motion vectors.** MVs are clamped (VP9 v0.7 §6.5.3–6.5.5; libvpx's border
+  extension) before any kernel call. The Go wrapper proves the source rectangle,
+  including the filter taps, lies inside the bordered buffer before entering
+  asm. A test drives extreme MVs on minimum-size frames.
 
-All exit criteria use the #125 protocol:
+## 5. Milestones (protocol, then targets derived from M0)
 
-- crowd_run 1080p, 300 frames, single thread;
+**Protocol for every timing:**
+
+- crowd_run 1080p, 300 frames, as in #125;
 - one pinned core, interleaved rounds;
-- measured only when the 1-minute load is under 8;
-- reference libvpx `ffmpeg -threads 1`, measured in the same session;
-- numbers in µs per frame.
+- 1-minute load under 8;
+- libvpx (`ffmpeg -threads 1`) measured in the same session;
+- results in µs per frame, plus the stage table of the flat profile.
 
-Each milestone also requires 373/0. The targets are **inferred**: they are the
-measured share of each stage, divided by an expected kernel speed-up. Each
-milestone's PR replaces its target with the measured number.
+**Order.** The algorithmic change (the copy removal, F1) comes before the
+assembly steps. After that, each codec goes in descending order of its measured
+share. For VP8 that is the loop filter before tokens (30% before 20%).
 
-| # | milestone | exit criterion (VP9 1-tile / VP8, libvpx 2623 / 2427) |
+| # | milestone | exit criterion |
 |---|---|---|
-| M0 = D0c | Port in place, decode switched | VP9 ≤ 7645, VP8 ≤ 5275 (no worse than govpx +2%) |
-| B1 | Wide-window bool `Reader` in boolcoder, used by both decoders' token loops | VP8 ≤ 4700 (token reading 20% → ~10%); VP9 ≤ 7100 |
-| K1 | `vpx.Filter4`, `vp9.LPF{8,16}[Dual]`, VP8 MB and simple filters: NEON + AVX2 | VP9 ≤ 6400 (loop filter 23% at 2.5x); VP8 ≤ 3500 (loop filter ~40% at 2.5x) |
-| K2 | `vp9.Convolve8*` put/avg, `vp8.SixTap*` and `Bilinear*` | VP9 ≤ 5000; VP8 ≤ 3200 |
-| K3 | itx (VP9 idct/iadst/wht with eob variants; VP8 idct/walsh) | VP9 ≤ 4300; VP8 ≤ 3000 |
-| K4 | intra predictors and reconstruction add | VP9 ≤ 3800; VP8 ≤ 2850 |
-| F1 | `vpx/frame` pool + `DecodeInto` (no per-frame copy, no per-frame allocation) | VP9 ≤ 3300; VP8 ≤ 2650; decode B/op per 300 frames ≤ 20 MB without Recycle |
-| K5 | High-bit-depth kernels; `vpx/pixel` deleted; no hot path depends on `GOEXPERIMENT=simd` | profile 2 10-bit vectors ≤ 1.3x libvpx; speed without simd within 3% of speed with it |
-| T1 | `vpx/rowmt`: VP8 N-worker MB-row threading; VP9 high-bit-depth row-MT | VP8 t4 ≤ 1.0x libvpx x1 (2427); VP9 1-tile t4 ≤ 2000 |
-| M∞ | Parity with libvpx, single core | VP9 ≤ 2623, VP8 ≤ 2427: closes go-avkit/decode#125 |
+| M0 = D0c | port in place | VP9 1-tile ≤ 7645, VP8 ≤ 5275 (govpx + 2%); D0c threads floor; **flat profile table** for port and libvpx committed in `docs/perf/` |
+| F1 | ref-counted `Picture.Release`, frame pool, decode Recycle on top | with Recycle: copy/alloc stage ≤ 1% of the profile; B/op per 300 frames ≤ 20 MB; µs/frame target = M0 − M0's copy/alloc stage time |
+| K1 | loop filter: `vpx.Filter4`, VP9 `LPF*`, VP8 MB and simple filters | each codec's loop-filter stage ≤ 1.2 × libvpx's same stage; whole-frame target = previous − (M0 stage − 1.2 × libvpx stage) |
+| B1 | `internal/bool` wide reader | bool/token stage ≤ 1.2 × libvpx's |
+| K2 | convolution (VP9 `Convolve8*`, VP8 `SixTap*`/`Bilinear*`) | inter-prediction stage ≤ 1.2 × libvpx's |
+| K3 | itx | itx stage ≤ 1.2 × libvpx's |
+| K4 | intra, reconstruction add | those stages ≤ 1.2 × libvpx's |
+| R1 | the remaining stages: modes/MV, other | **TBD from M0.** Each stage above 1.2 × libvpx in M0's table gets its own milestone with the same rule |
+| K5 | high bit depth; `internal/pixel` empty; no hot path on Go SIMD | on the profile-2 10-bit vectors, µs/frame ≤ 1.3 × libvpx (same protocol, each vector's frames summed); the build without `GOEXPERIMENT=simd` within 3% of the build with it, on crowd_run 8-bit and on the profile-2 vectors |
+| T1 | `internal/rowmt`: VP8 N-worker MB rows; VP9 high-bit-depth row-MT | crowd_run t2 and t4 (and the 10-bit profile-2 crowd_run encode for VP9): t4 ≤ 0.35 × t1 for VP9 4-tile, ≤ 0.45 × t1 for VP9 1-tile and VP8; the threaded vectors are 373/0 |
+| M∞ | parity | t1 VP9 1-tile ≤ 2623, VP8 ≤ 2427 (libvpx x1); this closes #125 |
 
-**Order.** B1 and K1 come first because they target the largest measured shares
-for VP8, which has the larger loop-filter share. K2 is next because of VP9's
-20% in vertical convolution. F1 comes after the kernels, so that its gain is not
-mixed in with theirs.
+**Rules for targets:**
 
-A milestone that misses its target is still released if it is faster than the
-previous step. Its PR records the measured gap, and the gap stays an open defect
-on #125.
+- The whole-frame number of each milestone is computed from M0's stage table.
+  It is not guessed beforehand.
+- A milestone that misses its target is still released if it is faster than the
+  previous step. Its PR records the gap, and the gap stays open on #125.
+
+**Withdrawn from revision 1:** the whole-frame targets (≤ 6400, ≤ 5000, …). They
+did not follow from the profile shares (see the 4272 µs floor) and are replaced
+by the stage rule above.
 
 ## 6. Bibliography (opened for this document)
 
-- *VP9 Bitstream & Decoding Process Specification*, v0.7, 22 February 2017
-  (Grange, de Rivaz, Hunt). Opened: the contents, §8.5.2 p. 87–88 (inter
-  prediction, `subpel_filters`), and §8.7.2 p. 100 (2D inverse transform).
-- RFC 6386, *VP8 Data Format and Decoding Guide*. Opened: the contents, §7.3
-  (`split`), §15.3 (MB filter), §18.3 (`interp`, `clamp255((a + 64) >> 7)`).
-- libvpx `351a0abb3b9601002a6cd9a22fdae8889c0131dc` (2026-11-25). Opened:
+- *VP9 Bitstream & Decoding Process Specification* v0.7, 22 February 2017.
+  Opened: contents, §8.5.2 pp. 87–88, §8.7.2 p. 100.
+- RFC 6386. Opened: contents, §7.3, §15.3, §18.3.
+- libvpx `351a0abb3b9601002a6cd9a22fdae8889c0131dc`:
   - `vpx_dsp/vpx_convolve.c`, `vpx_dsp/loopfilter.c`, `vpx_dsp/inv_txfm.c`,
     `vpx_dsp/inv_txfm.h`, `vpx_dsp/txfm_common.h`;
   - `vp9/common/vp9_filter.c`;
   - `vp8/common/filter.c`, `filter.h`, `loopfilter_filters.c`, `idctllm.c`.
-- govpx v0.5.2 (`thesyncim/govpx`): `LICENSE`, `NOTICE`, `UPSTREAM.md`,
-  `third_party/goav1/`, plus line counts and the `internal/pixel` import graph.
-- go-avkit/decode v0.19.1 (`vpx.go`, `decode.go`, `README.md`) and issue #125.
-- go-videodsp/kernels `docs/design/design.md` and its exported API.
+- govpx v0.5.3: root listing, `UPSTREAM.md`, `NOTICE`, `third_party/goav1/`,
+  `internal/vp9/dsp/idct8.go`, line counts, and the `internal/pixel` import
+  graph.
+- go-avkit/decode `e59325a`: `vpx.go`, `go.mod`, README; issue #125.
+- go-avkit/h265: `recycle.go:191`.
+- go-videodsp/kernels: `docs/design/design.md`.
 
 **Not opened, and to open at the milestone named:**
 
 - `vpx_dsp/bitreader.h` and `vp8/decoder/dboolhuff.h` (B1);
 - `vp9/decoder/vp9_decodeframe.c` and `vp8/decoder/threading.c` (T1);
-- `vp9/common/vp9_reconintra.c` and `vpx_dsp/intrapred.c` (K4).
+- `vp9/common/vp9_reconintra.c` and `vpx_dsp/intrapred.c` (K4);
+- `idct_core_simd.go:26` was cited by the reviewers and was not re-read here.
